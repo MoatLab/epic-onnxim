@@ -1,102 +1,67 @@
 #include "Gemm.h"
 
-#include "../Model.h"
-#include "../Tensor.h"
+Gemm::Gemm(SimulationConfig config, Model* model, onnx::NodeProto& node, uint32_t target_core)
+    : Operation(config, model, node, target_core) {
+  const auto& a = get_input(0)->get_dims();
+  const auto& b = get_input(1)->get_dims();
+  if (a.empty() || b.empty() || b.size() > 2)
+    throw std::invalid_argument("MatMul requires a non-scalar input and shared matrix or vector weights");
+  int last = int(a.size()) - 1;
+  _a = {get_input(0), last - 1, last};
+  _b = {get_input(1), 0, b.size() == 1 ? -1 : 1};
+  for (const auto& attr : node.attribute()) {
+    if (attr.name() == "transA" && attr.i()) std::swap(_a.row_axis, _a.col_axis);
+    if (attr.name() == "transB" && attr.i()) std::swap(_b.row_axis, _b.col_axis);
+  }
+  _depth = a.at(_a.col_axis);
+  if (!_depth || _depth != b.at(_b.row_axis))
+    throw std::invalid_argument("MatMul requires equal, nonzero reduction dimensions");
+  uint64_t rows = _a.tensor->num_elements() / _depth;
+  if (rows > UINT32_MAX) throw std::overflow_error("MatMul row count overflow");
+  _rows = rows;
+  _columns = b.size() == 1 ? 1 : b[_b.col_axis];
+  std::vector<uint32_t> shape(a.begin(), a.begin() + std::max(last - 1, 0));
+  int row_axis = -1, col_axis = -1;
+  if (a.size() > 1) {
+    row_axis = shape.size();
+    shape.push_back(a[_a.row_axis]);
+  }
+  if (b.size() > 1) {
+    col_axis = shape.size();
+    shape.push_back(_columns);
+  }
+  _has_bias = num_inputs() == 3;
+  if (_has_bias && get_input(2)->num_elements() != _columns)
+    throw std::invalid_argument("Gemm requires a bias per output column");
+  define_output(0, shape);
+  _y = {get_output(0), row_axis, col_axis};
+}
 
-Gemm::Gemm(SimulationConfig config, Model* model, onnx::NodeProto& node_proto, uint32_t target_core)
-    : Operation(config, model, node_proto, target_core) {
-  Mdim = 1;
-  Cdim_w = 0;
-  Cdim = 1;
-  Ndim = 0;
-
-  for (auto attribute : node_proto.attribute()) {
-    if (attribute.name() == "alpha") {
-      _alpha = attribute.f();
-    } else if (attribute.name() == "beta") {
-      _beta = attribute.f();
-    } else if (attribute.name() == "transA") {
-      _transA = attribute.i();
-      if (_transA) {
-        Cdim = 0;
-        Ndim = 1;
+Lines Gemm::Matrix::block(const SimulationConfig& config, uint32_t row, uint32_t col,
+                          uint32_t rows, uint32_t cols) const {
+  Lines lines(config, tensor->get_address());
+  auto rs = row_axis < 0 ? 0 : tensor->stride(row_axis);
+  auto cs = col_axis < 0 ? 0 : tensor->stride(col_axis);
+  if (!tensor->row_major() && row_axis > 0 && col_axis != 0) {
+    // Flattened batch axes can be physically separated after layout folding.
+    const auto& shape = tensor->get_dims();
+    for (uint32_t i = 0; i < rows; ++i) {
+      uint32_t flat = row + i;
+      uint64_t offset = col * cs;
+      for (int axis = row_axis; axis >= 0; --axis) {
+        offset += (flat % shape[axis]) * tensor->stride(axis);
+        flat /= shape[axis];
       }
-    } else if (attribute.name() == "transB") {
-      _transB = attribute.i();
-      if (_transB) {
-        Mdim = 0;
-        Cdim_w = 1;
-      }
+      lines.add(offset, cols, cs);
     }
+    return lines;
   }
-
-  _input_shape = get_input(0)->get_dims();
-  _weight_shape = get_input(1)->get_dims();
-  _output_shape = _input_shape;
-  _output_shape[_input_shape.size()-2+Ndim] = _input_shape[_input_shape.size()-2 + Ndim];
-  _output_shape[_input_shape.size()-2+Cdim] = _weight_shape[Mdim];
-
-  _batch_size = 1;
-  for (int i=0; i<_input_shape.size()-2;i++)
-    _batch_size *= _input_shape.at(i);
-
-  spdlog::trace("GemmWS: input_shape: {}", _input_shape);
-  spdlog::trace("GemmWS: output_shape : {}", _output_shape);
-
-  std::vector<uint32_t> bias_shape;
-  if (node_proto.input().size() == 3) {
-    bias_shape = get_input(2)->get_dims();
-    assert(bias_shape[0] == _output_shape[_input_shape.size()-2+Cdim]);
+  uint64_t first = row * rs + col * cs;
+  if (cols == 1 || (rows > 1 && rs < cs)) {
+    std::swap(rs, cs);
+    std::swap(rows, cols);
   }
-
-  Tensor* pre_defind_tensor = _model->find_tensor(node_proto.output(0));
-  if (pre_defind_tensor == nullptr) {
-    std::unique_ptr<Tensor> output_tensor = std::make_unique<Tensor>(
-        _id, node_proto.output(0), _output_shape, _config.precision, false);
-    _outputs.push_back(output_tensor.get()->get_id());
-    _model->add_tensor(std::move(output_tensor));
-  } else {
-    pre_defind_tensor->redefine_tensor(_id, _output_shape);
-  }
-}
-
-Gemm::Gemm(SimulationConfig config, MappingTable& mapping_table,
-           std::vector<uint32_t> input_shape,
-           std::vector<uint32_t> weight_shape,
-           std::vector<uint32_t> output_shape, uint32_t target_core)
-    : Operation(config, mapping_table, target_core) {
-  Mdim = 1;
-  Cdim_w = 0;
-  Cdim = 1;
-  Ndim = 0;
-  _input_shape = input_shape;
-  _weight_shape = weight_shape;
-  _output_shape = output_shape;
-
-  _batch_size = 1;
-  for (int i=0; i<_input_shape.size()-2;i++)
-    _batch_size *= _input_shape.at(i);
-
-  spdlog::debug("[Gemm] input_shape: {}", _input_shape);
-  spdlog::debug("[Gemm] output_shape : {}", _output_shape);
-}
-
-Gemm::Gemm(SimulationConfig config, Model* model, std::string name,
-            std::map<std::string, std::string> &attributes, uint32_t target_core) 
-    :Operation(config, model, name, attributes, target_core) {
-  Mdim = 1;
-  Cdim_w = 0;
-  Cdim = 1;
-  Ndim = 0;
-  _batch_size = 1;
-
-  _input_shape = parse_dims(get_attribute("input_shape"));
-  _output_shape = parse_dims(get_attribute("output_shape"));
-  _weight_shape = parse_dims(get_attribute("weight_shape"));
-  std::unique_ptr<Tensor> output_tensor = std::make_unique<Tensor>(
-        _id, name_gen(_name, "out"), _output_shape, _config.precision, false);
-  _outputs.push_back(output_tensor.get()->get_id());
-  _model->add_tensor(std::move(output_tensor));
-  spdlog::debug("[Gemm] input_shape: {}", _input_shape);
-  spdlog::debug("[Gemm] output_shape : {}", _output_shape);
+  for (uint32_t i = 0; i < rows; ++i)
+    lines.add(first + i * rs, cols, cs);
+  return lines;
 }

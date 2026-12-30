@@ -1,10 +1,12 @@
+#include <filesystem>
 #include <fstream>
-#include <google/protobuf/io/zero_copy_stream_impl.h>
+#include <set>
 #include "Model.h"
+#include "LayoutFold.h"
 #include "operations/OperationFactory.h"
-#include "operations/Attention.h"
 
-Model::Model(std::string onnx_path, json model_config, SimulationConfig config, std::string name, MappingTable& mapping_table) {
+Model::Model(std::string onnx_path, json model_config, SimulationConfig config, std::string name)
+    : _mapping_table(std::filesystem::path(onnx_path).replace_extension(".mapping"), config) {
   _onnx_path = onnx_path;
   _id = generate_id();
   _name = name;
@@ -15,19 +17,9 @@ Model::Model(std::string onnx_path, json model_config, SimulationConfig config, 
     _request_time = uint64_t(double(_model_config["request_time"]) * 1000 * 1000 * 1000); // Pico seconds
   else
     _request_time = 0;
-  _mapping_table = mapping_table;
-  if (_model_config.contains("partition_id")) {
-    _partition_id = uint32_t(_model_config["partition_id"]);
-  }
   if (_model_config.contains("target_core")) {
     _target_core = uint32_t(_model_config["target_core"]);
   }
-}
-
-Model::Model(json model_config, SimulationConfig config, std::string name)
-      :_model_config(model_config), _config(config), _name(name) {
-  _id = generate_id(); 
-  _mapping_table = MappingTable(_config);
 }
 
 Tensor* Model::get_tensor(uint32_t id) {
@@ -47,93 +39,75 @@ void Model::add_tensor(std::unique_ptr<Tensor> edge) {
   _tensor_map[edge->get_id()] = std::move(edge);
 }
 
-void Model::initialize_model(std::vector<std::unique_ptr<Tensor>>& weight_table) {
+/* Under layout NHWC the spatial operations index a 4-D activation as [N, H, W, C]
+ * (Operation.cc); ONNX declares it [N, C, H, W]. */
+static bool read_as_activation(const onnx::GraphProto& graph, const std::string& name) {
+  static const std::set<std::string> spatial_ops = {
+      "Conv", "FusedConv", "MaxPool", "GlobalAveragePool", "AveragePool", "AdaptiveAveragePool"};
+  for (auto& node : graph.node())
+    if (spatial_ops.contains(node.op_type()) && node.input_size() > 0 && node.input(0) == name)
+      return true;
+  return false;
+}
+
+void Model::initialize_model() {
   auto start = std::chrono::high_resolution_clock::now();
-
+  if (_target_core >= _config.num_cores) throw std::invalid_argument("invalid target_core");
   onnx::ModelProto model_proto;
-  std::vector<std::unique_ptr<Tensor>> input_tensors;
-  std::ifstream model_istream(_onnx_path);
-  if (!model_istream) {
-    spdlog::error("Error opening file: {}", _onnx_path);
-    exit(EXIT_FAILURE);
-  }
-  google::protobuf::io::IstreamInputStream zero_copy_input(&model_istream);
-  model_proto.ParseFromZeroCopyStream(&zero_copy_input) && model_istream.eof();
-  auto input = model_proto.graph().input();
+  std::ifstream file(_onnx_path, std::ios::binary);
+  if (!file || !model_proto.ParseFromIstream(&file) || !model_proto.has_graph())
+    throw std::runtime_error("cannot read ONNX graph: " + _onnx_path);
+  const auto& graph = model_proto.graph();
+  for (const auto& initializer : graph.initializer())
+    add_tensor(std::make_unique<Tensor>(_root_node_id, initializer, _config.precision, true));
 
-  for (auto iter: input) {
+  for (const auto& input : graph.input()) {
+    const auto& input_name = input.name();
+    if (find_tensor(input_name)) continue;  // An initializer can also be a graph input.
     std::vector<uint32_t> input_dim;
-    std::string input_name = iter.name();
-    auto input_shape = iter.type().tensor_type().shape();
-
-    /* Parsing input tensor shape */
-    for (int dim_idx=0; dim_idx<input_shape.dim_size(); dim_idx++) {
-      /* Get axis, dynamic axis */
-      int dim_value = input_shape.dim(dim_idx).dim_value();
-      std::string dim_param = input_shape.dim(dim_idx).dim_param();
-      spdlog::debug("input name: {} val: {} param: {}", input_name, dim_value, dim_param);
-      if (dim_value==0 && dim_param!="") {
-        /* Check local axis map */
-        if (_axis_map.find(dim_param) != _axis_map.end())
-          input_dim.push_back(_axis_map[dim_param]);
-        else {
-          /* Fallback to config file and read dynamic axis */
-          input_dim.push_back(_model_config[dim_param]);
-          _axis_map[dim_param] = _model_config[dim_param];
-        }
-      } else {
-        input_dim.push_back(dim_value);
-      }
+    for (const auto& axis : input.type().tensor_type().shape().dim()) {
+      int64_t value = axis.has_dim_value() ? axis.dim_value()
+                                          : _model_config.at(axis.dim_param()).get<int64_t>();
+      if (value < 0 || value > UINT32_MAX)
+        throw std::invalid_argument("invalid input dimension: " + input_name);
+      input_dim.push_back(value);
     }
 
-    /* NCHW to NHWC convert */
-    if (input.size()==1 && input_dim.size()==4 && input_dim.at(2)==input_dim.at(3)) {
+    if (_config.layout == "NHWC" && input_dim.size() == 4 && read_as_activation(model_proto.graph(), input_name)) {
       uint32_t channel = input_dim.at(1);
       input_dim.erase(input_dim.begin() + 1);
       input_dim.push_back(channel);
     }
 
-    auto input_tensor = std::make_unique<Tensor>(_root_node_id, input_name, input_dim, _config.precision * 16, true);
-    int id = input_tensor->get_id();
-    input_tensor->set_produced();
-    _tensor_map[id] = std::move(input_tensor);
+    auto input_tensor = std::make_unique<Tensor>(_root_node_id, input_name, input_dim, _config.precision, true);
+    /* An index argument of the kernel: an int64[1] input bound by name in the models list. */
+    if (input.type().tensor_type().elem_type() == onnx::TensorProto::INT64 &&
+        _model_config.contains(input_name))
+      input_tensor->set_values({int64_t(_model_config[input_name])});
+    add_tensor(std::move(input_tensor));
   }
 
-  for(auto it = weight_table.begin(); it != weight_table.end(); it++) {
-    //initialize weights
-    auto tensor = std::make_unique<Tensor>(*it->get());
-    tensor->set_produced();
-    uint32_t id = tensor->get_id();
-    _tensor_map[id] = std::move(tensor);
-  }
-
-
-  for(auto node_proto : model_proto.graph().node()) {
+  std::vector<Operation*> op_of_node;
+  for (auto& node_proto : *model_proto.mutable_graph()->mutable_node()) {
     auto node = OperationFactory::create_operation(this, node_proto, _target_core);
-    if(node != nullptr) {
-      int node_id = node->get_id();
-      _operation_map[node->get_id()] = std::move(node);
-      /* For skipping attention block */
-      if (node_proto.op_type() == "SkipLayerNormalization" && _model_config.contains("nr_atten"))
-        if (_model_config["nr_atten"] != -1 && ++nr_skip >= int(_model_config["nr_atten"])*2) {
-          _operation_map[node_id].get()->_outputs.clear();
-          break;
-        }
-    }
+    op_of_node.push_back(node.get());
+    _operation_map[node->get_id()] = std::move(node);
+  }
+
+  LayoutFold fold = plan_layout_fold(model_proto.graph());
+  for (auto& [name, order] : fold.storage_order)
+    find_tensor(name)->set_storage_order(order);
+  for (auto& [node, into] : fold.folded_into) {
+    Operation* op = op_of_node[node];
+    op->_folded_into = into;
+    op->get_output(0)->alias(op->get_input(0));
+    spdlog::info("Layer {} {} -> {} folded into {}", op->get_optype(), op->get_input(0)->get_name(),
+                 op->get_output(0)->get_name(), into);
   }
 
   for(auto& [key, val] : _operation_map) {
-    /* Attention is speacial case */
-    if (val->get_optype() == "Attention") {
-      Attention* attention_node = static_cast<Attention*>(val.get());
-      attention_node->initialize_onnx_tiles(_mapping_table);
-      int projection_id = attention_node->_projection_node->get_id();
-      _operation_map[projection_id] = std::move(std::unique_ptr<GemmWS>(attention_node->_projection_node));
-      _operation_map[projection_id]->initialize_tiles(_mapping_table);
-    }
-    else {
+    if (val->folded_into().empty())
       val->initialize_tiles(_mapping_table);
-    }
   }
 
   for (auto& [key, val]: _operation_map) {
@@ -149,28 +123,6 @@ void Model::initialize_model(std::vector<std::unique_ptr<Tensor>>& weight_table)
   spdlog::info("{} Model initialization time: {:2f} seconds", _onnx_path, duration.count());
 }
 
-void Model::initialize_weight(std::vector<std::unique_ptr<Tensor>>& weight_table) {
-  spdlog::info("Model Name");
-
-  weight_table.clear();
-  onnx::ModelProto model_proto;
-  std::ifstream model_istream(_onnx_path);
-  if (!model_istream) {
-    spdlog::error("Error opening file: {}", _onnx_path);
-    exit(EXIT_FAILURE);
-  }
-  google::protobuf::io::IstreamInputStream zero_copy_input(&model_istream);
-  model_proto.ParseFromZeroCopyStream(&zero_copy_input) && model_istream.eof();
- for(auto initializer : model_proto.graph().initializer()) {
-    //initialize weights
-    auto tensor = std::make_unique<Tensor>(_root_node_id, initializer, _config.precision, true);
-    tensor->set_produced();
-    weight_table.push_back(std::move(tensor));
-
-  }
-}
-
-
 void Model::set_layer_finish(uint32_t id) {
   _operation_map[id]->set_finish();
   for(auto op_id : _operation_map[id]->get_child_nodes()) {
@@ -182,10 +134,6 @@ void Model::set_layer_finish(uint32_t id) {
 
 }
 
-uint32_t Model::executable_layer_size() {
-  return _executable_layer.size();
-}
-
 Operation* Model::get_executable_tile() {
   Operation* op = nullptr;
   if (_executable_layer.size()){
@@ -193,13 +141,6 @@ Operation* Model::get_executable_tile() {
     _executable_layer.erase(_executable_layer.begin());
   }
   return op;
-}
-
-void Model::update_start_time(uint64_t start_time) {
-  if (!_started) {
-    _start_time = start_time;
-    _started = true;
-  }
 }
 
 bool Model::check_finish() {
@@ -217,36 +158,4 @@ bool Model::check_exist_in_exeutable(uint32_t op_id) {
     }
   }
   return false;
-}
-
-bool Model::check_regressive() {
-  if (_axis_map.find("total_seq_len") == _axis_map.end()){
-    spdlog::info("No total_seq_len!");
-    return false;
-  }
-  if ((_axis_map["total_seq_len"]+1) == _model_config["output_seq_len"]) {
-    spdlog::info("Reached output seq len");
-    return false;
-  }
-  return true;
-}
-
-void Model::prepare_regressive() {
-  /* This method should be called when check_regressive() is true */
-  if (_axis_map["past_seq_len"] == 0) {
-    _axis_map["past_seq_len"] = _axis_map["seq_len"];
-    _axis_map["seq_len"] = 1;
-    _axis_map["total_seq_len"]++;
-  } else {
-    _axis_map["past_seq_len"]++;
-    _axis_map["seq_len"] = 1;
-    _axis_map["total_seq_len"]++;
-  }
-
-  _operation_map.clear();
-  _tensor_map.clear();
-  _executable_layer.clear();
-  nr_skip = 0;
-  _start_time = 0;
-  _started = false;
 }

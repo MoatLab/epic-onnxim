@@ -1,14 +1,11 @@
 #include "Core.h"
 #include "SystolicWS.h"
-#include "SystolicOS.h"
 
 #include "helper/HelperFunctions.h"
 
 std::unique_ptr<Core> Core::create(uint32_t id, SimulationConfig config) {
   if (config.core_config[id].core_type == CoreType::SYSTOLIC_WS) {
     return std::make_unique<SystolicWS>(id, config);
-  } else if (config.core_config[id].core_type == CoreType::SYSTOLIC_OS) {
-    return std::make_unique<SystolicOS>(id, config);
   } else {
       spdlog::error("[Configuration] Invalid core type...!");
     exit(EXIT_FAILURE);
@@ -74,12 +71,9 @@ void Core::issue(std::unique_ptr<Tile> op) {
 }
 
 std::unique_ptr<Tile> Core::pop_finished_tile() {
-  std::unique_ptr<Tile> result = std::make_unique<Tile>(Tile{});
-  result->status = Tile::Status::EMPTY;
-  if (_finished_tiles.size() > 0) {
-    result = std::move(_finished_tiles.front());
-    _finished_tiles.pop();
-  }
+  if (_finished_tiles.empty()) return nullptr;
+  auto result = std::move(_finished_tiles.front());
+  _finished_tiles.pop();
   return result;
 }
 
@@ -113,24 +107,20 @@ void Core::cycle() {
       if (inst->size == 0) {
         spdlog::error("[Core {}] MVIN issue addr: {:x}, size: {:x}", _id, inst->dest_addr, inst->size);
       }
-      if (!buffer->check_allocated(inst->dest_addr, buffer_id) &&
-          buffer->check_remain(inst->size, buffer_id)) {
+      if (!buffer->check_allocated(inst->dest_addr, buffer_id)) {
         _ld_inst_queue.push(std::move(inst));
         issued = true;
       } else {
         /*Invalid state */
-        spdlog::error("Destination allocated: {} Size remain: {}", buffer->check_allocated(inst->dest_addr, buffer_id), buffer->check_remain(inst->size, buffer_id));
-        spdlog::error("[Core {}] MVIN issue panic addr: {:x}, size: {} B", _id, inst->dest_addr, inst->size*_config.dram_req_size);
+        spdlog::error("[Core {}] MVIN destination already allocated: addr {:x}, size {} B", _id, inst->dest_addr, inst->size*_config.dram_req_size);
         buffer->print_all(buffer_id);
         exit(EXIT_FAILURE);
       }
     } else if (inst->opcode == Opcode::MOVOUT ||
                inst->opcode == Opcode::MOVOUT_POOL) {
-      /* ST inst queue */
-      if (buffer->check_hit(inst->dest_addr, buffer_id)) {
-        _st_inst_queue.push(std::move(inst));
-        issued = true;
-      }
+      /* ST inst queue: waits there for its result, so later instructions still issue */
+      _st_inst_queue.push(std::move(inst));
+      issued = true;
     } else {
       /* Ex inst queue */
       if (inst.get() == 0) {
@@ -148,7 +138,8 @@ void Core::cycle() {
     }
   }
   for (auto tile = _tiles.begin() ; tile < _tiles.end(); tile++) {
-    if ((*tile)->instructions.empty() && (*tile)->inst_finished) {
+    /* A tile ends when its results are written back, so the next layer reads them. */
+    if ((*tile)->instructions.empty() && (*tile)->inst_finished && _waiting_write_reqs == 0) {
       (*tile)->status = Tile::Status::FINISH;
       (*tile)->stat.cycles = _core_cycle - (*tile)->stat.start_cycle;
       (*tile)->stat.memory_stall =
@@ -336,8 +327,7 @@ void Core::handle_ld_inst_queue() {
       }
       int ret = buffer->prefetch(front->dest_addr, buffer_id, front->size, front->size);
       if (!ret) {
-        spdlog::error("Destination allocated: {} Size remain: {}", buffer->check_allocated(front->dest_addr, buffer_id), buffer->check_remain(front->size, buffer_id));
-        spdlog::error("instruction panic opcode: {:x}, addr: {:x}, size: {} B", (int)front->opcode, front->dest_addr, front->size*_config.dram_req_size);
+        spdlog::error("[Core {}] MVIN destination already allocated: addr {:x}, size {} B", _id, front->dest_addr, front->size*_config.dram_req_size);
         std::exit(EXIT_FAILURE);
       }
       for (addr_type addr : front->src_addrs) {
@@ -363,7 +353,7 @@ void Core::handle_ld_inst_queue() {
 
 void Core::handle_st_inst_queue() {
   if (!_st_inst_queue.empty()) {
-    std::unique_ptr<Instruction> front = std::move(_st_inst_queue.front());
+    std::unique_ptr<Instruction>& front = _st_inst_queue.front();
     if (front->opcode == Opcode::MOVOUT || front->opcode == Opcode::MOVOUT_POOL) {
       Sram *buffer;
       int buffer_id;

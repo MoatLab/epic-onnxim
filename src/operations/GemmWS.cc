@@ -1,294 +1,138 @@
 #include "GemmWS.h"
 
-#include "../Model.h"
-
-GemmWS::GemmWS(SimulationConfig config, Model* model,
-               onnx::NodeProto& node_proto, uint32_t target_core)
-    : Gemm(config, model, node_proto, target_core) {}
-
-GemmWS::GemmWS(SimulationConfig config, Model* model, onnx::NodeProto& node_proto, bool has_bias, uint32_t target_core)
-        : GemmWS(config, model, node_proto, target_core) {
-        this->has_bias = has_bias;
-}
-
-GemmWS::GemmWS(SimulationConfig config, MappingTable& mapping_table,
-               std::vector<uint32_t> input_shape,
-               std::vector<uint32_t> weight_shape,
-               std::vector<uint32_t> output_shape,
-               uint32_t target_core)
-    : Gemm(config, mapping_table, input_shape, weight_shape, output_shape, target_core) {}
-
-GemmWS::GemmWS(SimulationConfig config, Model* model, std::string name,
-               std::map<std::string, std::string>& attributes, uint32_t target_core)
-    : Gemm(config, model, name, attributes, target_core) {
-  has_bias = std::stoi(get_attribute("has_bias"));
-}
-
 void GemmWS::initialize_tiles(MappingTable& mapping_table) {
-  Mapping::LoopCounts key{.N = _output_shape[_input_shape.size()-2 + Ndim] * _batch_size,
-                          .C = _weight_shape[Cdim_w],
-                          .M = _weight_shape[Mdim],
-                          .S = 1,
-                          .R = 1,
-                          .Q = 1,
-                          .P = 1,
-                          .target_core = target_core};
-
-  Mapping mapping;
-  try {
-    mapping = mapping_table.at(key);
-  } catch (const std::out_of_range& e) {
-    spdlog::error("Key not found: N: {} C: {} M: {} P: {} Q: {} S: {} R: {}",
-      key.N, key.C, key.M, key.P, key.Q, key.S, key.R);
-    std::exit(EXIT_FAILURE);
+  if (!_rows || !_columns) return;
+  if (_rows == 1 || _columns == 1) {
+    initialize_vector_tiles();
+    return;
   }
-  int core_id = -1; // starts from 0
-  for (uint32_t N = 0; N < mapping.tile_out_loop.N; N++) {
-    for (uint32_t M = 0; M < mapping.tile_out_loop.M; M++) {
-      for (uint32_t C = 0; C < mapping.tile_out_loop.C; C++) {
-        if (C == 0) {
-          core_id = (core_id + 1) % _config.num_cores;
-        }
-        std::unique_ptr<Tile> tile = std::make_unique<Tile>(Tile{
-          .status = Tile::Status::INITIALIZED,
-          .optype = "Gemm",
-          .layer_id = _id,
-          .batch = N,
-          .Q = 1,
-          .P = 1,
-          .M = M,
-          .C = C,
-          .S = 1,
-          .R = 1,
-          .accum = C != 0,
-          .core_id = core_id
-        });
-        _tiles.push_back(std::move(tile));
-        initialize_instructions(_tiles.back().get(), mapping);
-        if (!_tiles.back().get()->instructions.size())
-          _tiles.pop_back();
-      }
-    }
-  }
-  float total_flops = key.M / ((float) 1e3) * key.N / ((float) 1e3) * key.C / ((float) 1e3) * 2;
-  float bias_flops = key.M / ((float) 1e3) * key.N / ((float) 1e3) / ((float) 1e3);
-  if (has_bias) {
-    total_flops += bias_flops;
-  }
-  spdlog::info("[GemmWs] Keys K = {}, N = {}, M = {}", key.C, key.N, key.M);
-  float total_memory = (key.M * key.C + key.N * key.C + key.N * key.M) * _config.precision / ((float) 1e9);
-  float bias_memory = key.M *_config.precision / ((float) 1e9);
-  if (has_bias) {
-    total_memory += bias_memory;
-  }
-  spdlog::info("[GemmWS]: total {} GFLOPs, {} GB", total_flops, total_memory);
-  float theoretical_compute_time = total_flops / _config.max_systolic_flops(target_core);
-  float theoretical_mem_time = total_memory / _config.max_dram_bandwidth();
-  float theoretical_time = std::max(theoretical_compute_time, theoretical_mem_time);
-  spdlog::info("[GemmWS]: Theoretical time(ms): {} Compute time: {} Memory time: {}",
-               theoretical_time * 1e3, theoretical_compute_time * 1e3, theoretical_mem_time * 1e3);
+  Mapping::LoopCounts key{.N = _rows, .C = _depth, .M = _columns};
+  initialize_mapped_tiles("Gemm", mapping_table.at(key, target_core));
 }
 
-void GemmWS::initialize_instructions(Tile* tile, Mapping mapping) {
-  int tout_m_offset = tile->M * mapping.tile_in_loop.M;
-  int tout_c_offset = tile->C * mapping.tile_in_loop.C;
-  int tout_n_offset = tile->batch * mapping.tile_in_loop.N;
-  int elems_per_access = _config.dram_req_size / _config.precision;
+Lines GemmWS::bias(uint32_t start, uint32_t count) {
+  Lines lines(_config, get_input(2)->get_address());
+  if (_columns == 1) lines.add(0, 1);
+  else lines.add(start, count);
+  return lines;
+}
 
-  addr_type act_sp_base_addr = SPAD_BASE;
-  addr_type weight_sp_base_addr = SPAD_BASE + mapping.tile_in_loop.N *
-                                                  mapping.tile_in_loop.C *
-                                                  _config.precision;
-
-
-  addr_type first_addr, second_addr, third_addr, output_addr;
-  first_addr = get_operand_addr(_INPUT_OPERAND);
-  second_addr = get_operand_addr(_INPUT_OPERAND+1);
-  third_addr = get_operand_addr(_INPUT_OPERAND+2);
-  output_addr = get_operand_addr(_OUTPUT_OPERAND);
-
-  int loop_size = _config.core_config[target_core].core_height;
-  int cloop_size = mapping.tile_in_loop.C;
-  for (int Ms = 0; Ms < mapping.tile_in_loop.M; Ms += loop_size) {
-    int M_offset = tout_m_offset + Ms;
-    int m_loop = M_offset + loop_size > mapping.total_loop.M
-                     ? mapping.total_loop.M - M_offset
-                     : loop_size;
-    if(m_loop <= 0) break;
-    /* MOVIN BIAS */
-    if(!tile->accum && has_bias) { 
-      std::vector<addr_type> bias_addrs;
-      for (int iter_m = 0; iter_m < m_loop; iter_m+=elems_per_access) {
-            int M = M_offset + iter_m;
-            if (M >= mapping.total_loop.M) continue;
-            bias_addrs.push_back(third_addr + _config.align_address(M * _config.precision));
-      }
-      tile->instructions.push_back(std::make_unique<Instruction>(Instruction{
-              .opcode = Opcode::MOVIN,
-              .dest_addr = ACCUM_SPAD_BASE + Ms * _config.precision,
-              .size = (uint32_t)bias_addrs.size(),
-              .src_addrs = std::vector<addr_type>(bias_addrs.begin(), bias_addrs.end()),
-              .operand_id = _INPUT_OPERAND + 2}));
-    }
-    for (int Cs = 0; Cs < mapping.tile_in_loop.C; Cs+= cloop_size) {
-      int C_offset = tout_c_offset + Cs;
-      int c_in_loop = C_offset + cloop_size > mapping.total_loop.C
-                      ? mapping.total_loop.C - C_offset
-                      : cloop_size;
-      /* MOVIN Weights */
-      addr_type weight_sp_addr =
-            weight_sp_base_addr +
-            (Ms * mapping.tile_in_loop.C + Cs) * _config.precision;
-      std::set<addr_type> weight_set;
-      for (int iter_m = 0; iter_m < m_loop; iter_m+=1) {
-        for (int iter_c = 0; iter_c < c_in_loop; iter_c+=elems_per_access) {
-          int C = C_offset + iter_c;
-          int M = M_offset + iter_m;
-          std::vector<uint32_t> weight_shape_2d;
-          std::vector<uint32_t> index;
-          weight_shape_2d.resize(2);
-          index.resize(2);
-          weight_shape_2d[1] = _weight_shape[Cdim_w];
-          weight_shape_2d[0] = _weight_shape[Mdim]; 
-          index[1] = C;
-          index[0] = M;
-          weight_set.insert(
-              second_addr + make_address(index, weight_shape_2d));
-        }
-      }
-      tile->instructions.push_back(std::make_unique<Instruction>(Instruction{
-          .opcode = Opcode::MOVIN,
-          .dest_addr = weight_sp_addr,
-          .size = (uint32_t)weight_set.size(),
-          .src_addrs = std::vector<addr_type>(weight_set.begin(), weight_set.end()),
-          .operand_id = _INPUT_OPERAND + 1,
-          .tile_m = mapping.tile_in_loop.M,
-          .tile_k = mapping.tile_in_loop.C}));
-
-      for (int Ns = 0; Ns < mapping.tile_in_loop.N; Ns += loop_size) {
-        int N_offset = tout_n_offset + Ns;
-        int n_loop = N_offset + loop_size > mapping.total_loop.N
-                          ? mapping.total_loop.N - N_offset
-                          : loop_size;
-        if(n_loop <= 0) break;
-        addr_type act_sp_addr =
-            act_sp_base_addr +
-            (Ns * mapping.tile_in_loop.C + Cs) * _config.precision;
-        addr_type out_sp_addr =
-            ACCUM_SPAD_BASE +
-            (Ns * mapping.tile_in_loop.M + Ms) * _config.precision;
-
-        /* MOVIN Activation */
-        if (Ms == 0) {
-          std::set<addr_type> input_set;
-          for (int iter_n = 0; iter_n < n_loop; iter_n++) {
-            for (int iter_c = 0; iter_c < c_in_loop; iter_c+=elems_per_access) {
-              uint32_t N = N_offset + iter_n;
-              uint32_t C = C_offset + iter_c;
-              std::vector<uint32_t> index;
-              if (_input_shape.size()==3)
-                index = {N/_input_shape.at(1), N%_input_shape.at(1), C};
-              
-              else
-                index = {N, C};
-              input_set.insert(
-                  first_addr + make_address(index, _input_shape));
-            }
-          }
-          tile->instructions.push_back(std::make_unique<Instruction>(Instruction{
-              .opcode = Opcode::MOVIN,
-              .dest_addr = act_sp_addr,
-              .size = (uint32_t)input_set.size(),
-              .src_addrs = std::vector<addr_type>(input_set.begin(), input_set.end()),
-              .operand_id = _INPUT_OPERAND,
-              .tile_k = mapping.tile_in_loop.C,
-              .tile_n = mapping.tile_in_loop.N}));
-        }
+void GemmWS::initialize_instructions(Tile* tile, const Mapping& mapping) {
+  const auto& inner = mapping.tile_in_loop;
+  const uint32_t row = tile->batch * inner.N, col = tile->M * inner.M, depth = tile->C * inner.C;
+  if (row >= _rows || col >= _columns || depth >= _depth) return;
+  const uint32_t rows = std::min(inner.N, _rows - row), cols = std::min(inner.M, _columns - col);
+  const uint32_t reduction = std::min(inner.C, _depth - depth);
+  const uint32_t step = _config.core_config[target_core].core_height;
+  const uint64_t bytes = _config.precision;
+  const auto weights = SPAD_BASE + uint64_t(inner.N) * inner.C * bytes;
+  auto& loads = tile->instructions;
+  std::deque<std::unique_ptr<Instruction>> compute;
+  for (uint32_t m = 0; m < cols; m += step) {
+    uint32_t width = std::min(step, cols - m);
+    if (!tile->accum && _has_bias)
+      loads.push_back(bias(col + m, width).transfer(Opcode::MOVIN, ACCUM_SPAD_BASE + m * bytes, _INPUT_OPERAND + 2));
+    for (uint32_t k = 0; k < reduction; k += step) {
+      uint32_t length = std::min(step, reduction - k);
+      addr_type weight = weights + (uint64_t(m) * inner.C + k) * bytes;
+      loads.push_back(_b.block(_config, depth + k, col + m, length, width)
+                          .transfer(Opcode::MOVIN, weight, _INPUT_OPERAND + 1));
+      for (uint32_t n = 0; n < rows; n += step) {
+        uint32_t height = std::min(step, rows - n);
+        addr_type input = SPAD_BASE + (uint64_t(n) * inner.C + k) * bytes;
+        addr_type output = ACCUM_SPAD_BASE + (uint64_t(n) * inner.M + m) * bytes;
+        if (!m)
+          loads.push_back(_a.block(_config, row + n, depth + k, height, length)
+                              .transfer(Opcode::MOVIN, input, _INPUT_OPERAND));
+        compute.push_back(std::make_unique<Instruction>(Instruction{
+            .opcode = Opcode::GEMM_PRELOAD, .dest_addr = output, .size = height,
+            .compute_size = height, .src_addrs = {input, weight},
+            .tile_m = width, .tile_k = length, .tile_n = height}));
+        if (depth + k + length == _depth)
+          compute.push_back(_y.block(_config, row + n, col + m, height, width)
+                                .transfer(Opcode::MOVOUT, output, _OUTPUT_OPERAND));
       }
     }
   }
-  /* Compute */
-  for(int Ms = 0; Ms < mapping.tile_in_loop.M; Ms += loop_size) {
-    int M_offset = tout_m_offset + Ms;
-    int m_loop = M_offset + loop_size > mapping.total_loop.M
-                     ? mapping.total_loop.M - M_offset
-                     : loop_size;
-    if(m_loop <= 0) break;
-    for (int Cs = 0; Cs < mapping.tile_in_loop.C; Cs+= cloop_size) {
-      int C_offset = tout_c_offset + Cs;
-      int c_in_loop = C_offset + cloop_size > mapping.total_loop.C
-                      ? mapping.total_loop.C - C_offset
-                      : cloop_size;
-      addr_type weight_sp_addr =
-            weight_sp_base_addr +
-            (Ms * mapping.tile_in_loop.C + Cs) * _config.precision;
-      for (int Ns = 0; Ns < mapping.tile_in_loop.N; Ns += loop_size) {
-        int N_offset = tout_n_offset + Ns;
-        int n_loop = N_offset + loop_size > mapping.total_loop.N
-                          ? mapping.total_loop.N - N_offset
-                          : loop_size;
-        if(n_loop <= 0) break;
-        addr_type act_sp_addr =
-            act_sp_base_addr +
-            (Ns * mapping.tile_in_loop.C + Cs) * _config.precision;
-        addr_type out_sp_addr =
-            ACCUM_SPAD_BASE +
-            (Ns * mapping.tile_in_loop.M + Ms) * _config.precision;
-        for(int c_iter = 0; c_iter < c_in_loop; c_iter+=_config.core_config[target_core].core_height) {
-          int c_iter_size = c_in_loop - c_iter > _config.core_config[target_core].core_height ? _config.core_config[target_core].core_height : c_in_loop - c_iter;
-          tile->instructions.push_back(std::make_unique<Instruction>(Instruction{
-              .opcode = Opcode::GEMM_PRELOAD,
-              .dest_addr = out_sp_addr,
-              .size = (uint32_t)n_loop,
-              .compute_size = (uint32_t)n_loop,
-              .src_addrs =
-                  std::vector<addr_type>{act_sp_addr, weight_sp_addr},
-              .tile_m = static_cast<unsigned int>(m_loop),
-              .tile_k = static_cast<unsigned int>(c_iter_size),
-              .tile_n = static_cast<unsigned int>(n_loop)}));
-        }
-      }
-    }
-  }
+  for (auto& inst : compute) tile->instructions.push_back(std::move(inst));
+}
 
-  /* MOVOUT */
-  if (tout_c_offset + mapping.tile_in_loop.C >= mapping.total_loop.C){
-    for (int Ms = 0; Ms < mapping.tile_in_loop.M; Ms += loop_size) {
-      int M_offset = tout_m_offset + Ms;
-      int m_loop = M_offset + loop_size > mapping.total_loop.M
-                      ? mapping.total_loop.M - M_offset
-                      : loop_size;
-      if(m_loop <= 0) break;
-      for (int Ns = 0; Ns < mapping.tile_in_loop.N; Ns += loop_size) {
-        int N_offset = tout_n_offset + Ns;
-        int n_loop = N_offset + loop_size > mapping.total_loop.N
-                          ? mapping.total_loop.N - N_offset
-                          : loop_size;
-        if(n_loop <= 0) break;
-        addr_type out_sp_addr =
-            ACCUM_SPAD_BASE +
-            (Ns * mapping.tile_in_loop.M + Ms) * _config.precision;
-        std::set<addr_type> output_set;
-        for (int iter_n = 0; iter_n < n_loop; iter_n++) {
-          for (int iter_m = 0; iter_m < m_loop; iter_m+=elems_per_access) {
-            uint32_t N = N_offset + iter_n;
-            uint32_t M = M_offset + iter_m;
-            std::vector<uint32_t> index;
-            if (_output_shape.size()==3)
-                index = {N/_output_shape.at(1), N%_output_shape.at(1), M};
-              else
-                index = {N, M};
-            output_set.insert(output_addr + make_address(index, _output_shape));
-          }
+// Split rows over cores, or split depth and reduce partial sums for short vectors.
+void GemmWS::initialize_vector_tiles() {
+  const bool left_vector = _rows == 1;
+  const uint32_t rows = left_vector ? _columns : _rows;
+  const uint32_t lanes = _config.core_config[target_core].vector_process_bit >> 3;
+  const uint32_t block = lanes * _config.core_config[target_core].core_height;
+  const uint32_t line = _config.dram_req_size;
+  const bool contiguous = left_vector ? _b.col_axis >= 0 && _b.tensor->stride(_b.col_axis) == 1
+                                      : _a.row_axis >= 0 && _a.tensor->stride(_a.row_axis) == 1;
+  const bool split_depth = rows < _config.num_cores && _depth > 1;
+  const uint32_t extent = split_depth ? _depth : rows;
+  const uint32_t parts = std::min(_config.num_cores, extent);
+  const uint64_t partials = uint64_t(parts) * rows;
+  const auto base = split_depth ? allocate_address(partials * _config.precision) : 0;
+  auto output = [&](uint32_t r, uint32_t count) {
+    return left_vector ? _y.block(_config, 0, r, 1, count) : _y.block(_config, r, 0, count, 1);
+  };
+  for (uint32_t part = 0; part < parts; ++part) {
+    uint32_t begin = uint64_t(part) * extent / parts, end = uint64_t(part + 1) * extent / parts;
+    uint32_t r0 = split_depth ? 0 : begin, r1 = split_depth ? rows : end;
+    uint32_t k0 = split_depth ? begin : 0, k1 = split_depth ? end : _depth;
+    uint32_t r_step = std::min(r1 - r0, lanes);
+    uint32_t k_step = std::min(k1 - k0, contiguous ? block / r_step : block);
+    if (!contiguous) r_step = std::min(r1 - r0, block / k_step);
+
+    auto tile = std::make_unique<Tile>(Tile{.status = Tile::Status::INITIALIZED,
+        .optype = "GemmVector", .layer_id = _id, .core_id = (int)part});
+    addr_type sp = SPAD_BASE, acc = ACCUM_SPAD_BASE;
+    std::vector<addr_type> vectors;
+    auto& loads = tile->instructions;
+    std::deque<std::unique_ptr<Instruction>> compute;
+    for (uint32_t r = r0; r < r1; r += r_step, acc += line) {
+      uint32_t count = std::min(r_step, r1 - r);
+      if (_has_bias && !split_depth)
+        loads.push_back(bias(r, count).transfer(Opcode::MOVIN, acc, _INPUT_OPERAND + 2));
+      for (uint32_t k = k0; k < k1; k += k_step) {
+        uint32_t length = std::min(k_step, k1 - k);
+        Lines matrix = left_vector ? _b.block(_config, k, r, length, count)
+                                   : _a.block(_config, r, k, count, length);
+        addr_type matrix_sp = sp;
+        loads.push_back(matrix.transfer(Opcode::MOVIN, sp, _INPUT_OPERAND + left_vector));
+        sp += line;
+        if (r == r0) {
+          Lines vector = left_vector ? _a.block(_config, 0, k, 1, length)
+                                     : _b.block(_config, k, 0, length, 1);
+          vectors.push_back(sp);
+          loads.push_back(vector.transfer(Opcode::MOVIN, sp, _INPUT_OPERAND + !left_vector));
+          sp += line;
         }
-          /*MOVOUT result at the last loop*/
-        tile->instructions.push_back(std::make_unique<Instruction>(Instruction{
-            .opcode = Opcode::MOVOUT,
-            .dest_addr = out_sp_addr,
-            .size = (uint32_t)output_set.size(),
-            .src_addrs = std::vector<addr_type>(output_set.begin(), output_set.end()),
-            .operand_id = _OUTPUT_OPERAND}));
+        compute.push_back(std::make_unique<Instruction>(Instruction{
+            .opcode = Opcode::MAC, .dest_addr = acc, .size = ceil_div(count * _config.precision, line),
+            .compute_size = count * length, .src_addrs = {matrix_sp, vectors[(k - k0) / k_step]}}));
       }
+      Lines store = split_depth ? Lines(_config, base) : output(r, count);
+      if (split_depth) store.add(uint64_t(part) * rows + r, count);
+      compute.push_back(store.transfer(Opcode::MOVOUT, acc, _OUTPUT_OPERAND));
     }
+    for (auto& inst : compute) tile->instructions.push_back(std::move(inst));
+    _tiles.push_back(std::move(tile));
   }
+  if (!split_depth) return;
+  _tiles.push_back(std::make_unique<Tile>(Tile{.status = Tile::Status::BAR, .layer_id = _id}));
+  auto tile = std::make_unique<Tile>(Tile{.status = Tile::Status::INITIALIZED,
+      .optype = "GemmVectorReduce", .layer_id = _id, .core_id = 0});
+  Lines partial(_config, base);
+  partial.add(0, partials);
+  tile->instructions.push_back(partial.transfer(Opcode::MOVIN, SPAD_BASE, _OUTPUT_OPERAND));
+  std::vector<addr_type> sources{SPAD_BASE};
+  if (_has_bias) {
+    sources.push_back(SPAD_BASE + line);
+    tile->instructions.push_back(bias(0, rows).transfer(Opcode::MOVIN, sources.back(), _INPUT_OPERAND + 2));
+  }
+  tile->instructions.push_back(std::make_unique<Instruction>(Instruction{
+      .opcode = Opcode::ADD, .dest_addr = ACCUM_SPAD_BASE,
+      .size = ceil_div(rows * _config.precision, line),
+      .compute_size = (parts - 1 + _has_bias) * rows, .src_addrs = std::move(sources)}));
+  tile->instructions.push_back(output(0, rows).transfer(Opcode::MOVOUT, ACCUM_SPAD_BASE, _OUTPUT_OPERAND));
+  _tiles.push_back(std::move(tile));
 }

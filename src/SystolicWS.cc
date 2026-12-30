@@ -21,7 +21,6 @@ void SystolicWS::cycle() {
       } else {
         int ret = _acc_spad.prefetch(front->dest_addr, front->accum_spad_id, front->size, front->zero_init? front->size : 1);
         if (!ret) {
-          spdlog::error("Destination allocated: {} Size remain: {}", _acc_spad.check_allocated(front->dest_addr, front->accum_spad_id), _acc_spad.check_remain(front->size, front->accum_spad_id));
           spdlog::error("instruction panic opcode: {:x}, addr: {:x}, size: {} B", (int)front->opcode, front->dest_addr, front->size*_config.dram_req_size);
           _acc_spad.print_all(front->accum_spad_id);
           std::exit(EXIT_FAILURE);
@@ -33,7 +32,6 @@ void SystolicWS::cycle() {
       } else {
         int ret = _spad.prefetch(front->dest_addr, front->spad_id, front->size, front->zero_init? front->size : 1);
         if (!ret) {
-          spdlog::error("Destination allocated: {} Size remain: {}", _spad.check_allocated(front->dest_addr, front->spad_id), _spad.check_remain(front->size, front->spad_id));
           spdlog::error("instruction panic opcode: {:x}, addr: {:x}, size: {} B", (int)front->opcode, front->dest_addr, front->size*_config.dram_req_size);
           _spad.print_all(front->spad_id);
           std::exit(EXIT_FAILURE);
@@ -131,35 +129,19 @@ cycle_type SystolicWS::get_vector_compute_cycles(std::unique_ptr<Instruction>& i
   cycle_type add_tree_iter = calculate_add_tree_iterations(inst->compute_size);
   cycle_type add_tree, scalar_ops, vector_ops;
   switch (inst->opcode) {
-    case Opcode::LAYERNORM:
-      add_tree = 2 * add_tree_iter * _config.core_config[_id].add_tree_latency;
-      scalar_ops = 2 * _config.core_config[_id].scalar_mul_latency + _config.core_config[_id].scalar_sqrt_latency;
-      // 1 addition, 1 subtraction, 1 division, 2 multiplication.
-      vector_ops = vec_op_iter * (2 * _config.core_config[_id].add_latency + 3 * _config.core_config[_id].mul_latency) * inst->tile_m;
-      return add_tree + scalar_ops + vector_ops;
-    case Opcode::SOFTMAX:
-      // 1 add tree, 1 compare tree
-      add_tree = 2 * add_tree_iter * _config.core_config[_id].add_tree_latency * inst->tile_m;
-      vector_ops =
-        vec_op_iter * (_config.core_config[_id].add_latency + _config.core_config[_id].exp_latency + _config.core_config[_id].mul_latency);
-      return add_tree + vector_ops;
     case Opcode::ADD:
       return vec_op_iter * _config.core_config[_id].add_latency;
     case Opcode::MUL:
       return vec_op_iter * _config.core_config[_id].mul_latency;
     case Opcode::MAC:
       return vec_op_iter * _config.core_config[_id].mac_latency;
-    case Opcode::SWISH: //TODO: Implement SWISH
-    case Opcode::GELU:
-      return vec_op_iter * _config.core_config[_id].gelu_latency;
     case Opcode::COMP:
+    case Opcode::MOV:
       return vec_op_iter * 1;
     case Opcode::ADDTREE:
       return add_tree_iter * _config.core_config[_id].add_tree_latency * inst->tile_m;
     case Opcode::DIV:
       return vec_op_iter * _config.core_config[_id].div_latency;
-    case Opcode::EXP:
-      return vec_op_iter * _config.core_config[_id].exp_latency;
     
   }
   spdlog::info("not configured operation. {}", inst->id);

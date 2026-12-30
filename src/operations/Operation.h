@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "../Common.h"
 #include "../Mapping.h"
 #include "../Tensor.h"
@@ -10,13 +12,8 @@ class OpParser;
 // Graph Node
 class Operation {
  public:
-  Operation(SimulationConfig config, Model* model, onnx::NodeProto& node_proto,
-            uint32_t id, uint32_t target_core);
-  Operation(SimulationConfig config, MappingTable& mapping_table, uint32_t target_core);
   Operation(SimulationConfig config, Model* model, onnx::NodeProto& node_proto, uint32_t target_core);
-  Operation(const Operation& operation);
-  Operation(SimulationConfig config, Model* model,
-            std::string name,  std::map<std::string, std::string>&attribute, uint32_t target_core);
+  Operation(const Operation&) = delete;
   virtual ~Operation() = default;
   virtual void set_finish();
 
@@ -32,19 +29,21 @@ class Operation {
   virtual void set_model(Model* model) { _model=model; }
   virtual std::vector<uint32_t> get_child_nodes();
   virtual std::deque<std::unique_ptr<Tile>>& get_tiles();
-  virtual void clear_tiles();
   virtual void initialize_tiles(MappingTable& mapping_table) = 0;
   virtual bool check_executable();
   bool check_finish() { return _finish; };
+  /* Output names of the nodes a folded node was absorbed into; empty when the
+   * node runs. A folded node has no tiles and its output is a view. */
+  const std::vector<std::string>& folded_into() { return _folded_into; }
   uint32_t target_core=0; // Targeted core id
 
  protected:
-  virtual void initialize_instructions(Tile* tile, Mapping mapping) {}
-  addr_type make_address(std::vector<uint32_t> index, std::vector<uint32_t> dims);
-  addr_type get_operand_addr(uint32_t operand_id);
-  std::string get_attribute(std::string key);
- protected:
-  static const uint32_t _NO_OPERAND = 0;
+  void initialize_mapped_tiles(const char* op, const Mapping& mapping);
+  virtual void initialize_instructions(Tile* tile, const Mapping& mapping) {}
+  void define_output(int index, std::vector<uint32_t> shape);
+  struct ByteRange { addr_type base; uint64_t bytes; };
+  void initialize_stream_tiles(std::optional<Opcode> vector_op, uint64_t ops_per_output_elem,
+                               std::vector<ByteRange> reads);
   static const uint32_t _INPUT_OPERAND = 100;
   static const uint32_t _OUTPUT_OPERAND = 200;
   uint32_t _id;
@@ -55,11 +54,7 @@ class Operation {
   onnx::NodeProto _proto;
   std::vector<uint32_t> _inputs;
   std::vector<uint32_t> _outputs;
-  std::map<std::string, std::string> _attributes;
   std::deque<std::unique_ptr<Tile>> _tiles;
-  std::vector<std::vector<std::vector<addr_type>>> _weight_addrs;
-  std::vector<std::vector<std::vector<std::vector<addr_type>>>> _input_addrs;
-  std::vector<std::vector<std::vector<std::vector<addr_type>>>> _output_addrs;
 
   int Ndim;    // Batch dimension of activation tensor (commoly 0)
   int Hdim;    // Height dimension of activation tensor
@@ -71,5 +66,6 @@ class Operation {
   int Rdim;    // Width dimension of weight tensor
 
   bool _finish;
+  std::vector<std::string> _folded_into;
   friend Model;
 };

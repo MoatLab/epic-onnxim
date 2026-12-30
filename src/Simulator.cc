@@ -1,20 +1,11 @@
 #include "Simulator.h"
 
-#include <filesystem>
-#include <string>
-
-#include "SystolicOS.h"
-#include "SystolicWS.h"
-
-namespace fs = std::filesystem;
-
-Simulator::Simulator(SimulationConfig config, bool language_mode)
-    : _config(config), _core_cycles(0), _language_mode(language_mode) {
+Simulator::Simulator(SimulationConfig config)
+    : _config(config), _core_cycles(0) {
   // Create dram object
   spdlog::info("Simulator Configuration:");
   for (int i=0; i<config.num_cores;i++)
-    spdlog::info("[Core {}] Systolic Array Throughput: {} GFLOPS, Spad size: {} KB, Accumulator size: {} KB",
-      i, config.max_systolic_flops(i), config.core_config[i].spad_size, config.core_config[i].accum_spad_size);
+    spdlog::info("[Core {}] Systolic Array Throughput: {} GFLOPS", i, config.max_systolic_flops(i));
   spdlog::info("DRAM Bandwidth {} GB/s", config.max_dram_bandwidth());
   _core_period = 1000000 / (config.core_freq);
   _icnt_period = 1000000 / (config.icnt_freq);
@@ -22,30 +13,9 @@ Simulator::Simulator(SimulationConfig config, bool language_mode)
   _core_time = 0;
   _dram_time = 0;
   _icnt_time = 0;
-  char* onnxim_path_env = std::getenv("ONNXIM_HOME");
-  std::string onnxim_path = onnxim_path_env != NULL?
-  std::string(onnxim_path_env) : std::string("./");
   if (config.dram_type == DramType::SIMPLE) {
     _dram = std::make_unique<SimpleDram>(config);
-  } else if (config.dram_type == DramType::RAMULATOR1) {
-    std::string ramulator_config = fs::path(onnxim_path)
-                                       .append("configs")
-                                       .append(config.dram_config_path)
-                                       .string();
-    spdlog::info("Ramulator config: {}", ramulator_config);
-    config.dram_config_path = ramulator_config;
-    _dram = std::make_unique<DramRamulator>(config);
-  } 
-  else if (config.dram_type == DramType::RAMULATOR2) 
-  {
-    std::string ramulator_config = fs::path(onnxim_path)
-                                       .append("configs")
-                                       .append(config.dram_config_path)
-                                       .string();
-    spdlog::info("Ramulator2 config: {}", ramulator_config);
-    config.dram_config_path = ramulator_config;
-    _dram = std::make_unique<DramRamulator2>(config);
-  } 
+  }
   else {
     spdlog::error("[Configuration] Invalid DRAM type...!");
     exit(EXIT_FAILURE);
@@ -54,8 +24,6 @@ Simulator::Simulator(SimulationConfig config, bool language_mode)
   // Create interconnect object
   if (config.icnt_type == IcntType::SIMPLE) {
     _icnt = std::make_unique<SimpleInterconnect>(config);
-  } else if (config.icnt_type == IcntType::BOOKSIM2) {
-    _icnt = std::make_unique<Booksim2Interconnect>(config);
   } else {
     spdlog::error("[Configuration] {} Invalid interconnect type...!");
     exit(EXIT_FAILURE);
@@ -72,11 +40,7 @@ Simulator::Simulator(SimulationConfig config, bool language_mode)
     _cores[core_index] = Core::create(core_index, config);
   }
 
-  //Configure Hardware Scheduler
-  _scheduler = Scheduler::create(_config, &_core_cycles, &_core_time, this);
-  
-  /* Create heap */
-  std::make_heap(_models.begin(), _models.end(), CompareModel());
+  _scheduler = std::make_unique<Scheduler>(_config, _core_cycles);
 }
 
 void Simulator::run_simulator() {
@@ -85,32 +49,19 @@ void Simulator::run_simulator() {
 }
 
 void Simulator::handle_model() {
-  if(_language_mode) {
-    _lang_scheduler->cycle();
-    if(_lang_scheduler->can_schedule_model()) {
-      _models.push_back(_lang_scheduler->pop_model());
-      std::push_heap(_models.begin(), _models.end(), CompareModel());
-    }
-  }
   while (!_models.empty() && _models.front()->get_request_time() <= _core_time) {
-    std::unique_ptr<Model> launch_model = std::move(_models.front());
     std::pop_heap(_models.begin(), _models.end(), CompareModel());
+    auto launch_model = std::move(_models.back());
     _models.pop_back();
-
-    launch_model->initialize_model(_weight_table[launch_model->get_name()]);
+    launch_model->initialize_model();
     launch_model->set_request_time(_core_time);
     spdlog::info("Schedule model: {} at {} us", launch_model->get_name(), _core_time);
-    _scheduler->schedule_model(std::move(launch_model), 1);
+    _scheduler->schedule_model(std::move(launch_model));
   }
 }
 
 void Simulator::cycle() {
-  OpStat op_stat;
-  ModelStat model_stat;
-  uint32_t tile_count;
-  bool is_accum_tile;
   while (running()) {
-    int model_id = 0;
 
     set_cycle_mask();
     // Core Cycle
@@ -120,17 +71,15 @@ void Simulator::cycle() {
 
       for (int core_id = 0; core_id < _n_cores; core_id++) {
         std::unique_ptr<Tile> finished_tile = _cores[core_id]->pop_finished_tile();
-        if (finished_tile->status == Tile::Status::FINISH) {
+        if (finished_tile) {
           _scheduler->finish_tile(core_id, finished_tile->layer_id);
         }
         // Issue new tile to core
         if (!_scheduler->empty()) {
-          is_accum_tile = _scheduler->is_accum_tile(core_id, 0);
-          if (_cores[core_id]->can_issue(is_accum_tile)) {
-            std::unique_ptr<Tile> tile = _scheduler->get_tile(core_id);
-            if (tile->status == Tile::Status::INITIALIZED) {
+          if (_cores[core_id]->can_issue(_scheduler->is_accum_tile(core_id))) {
+            if (auto tile = _scheduler->get_tile(core_id)) {
               _cores[core_id]->issue(std::move(tile));
-              _tile_timestamp.push_back(std::chrono::high_resolution_clock::now());
+              ++_tile_count;
             }
           }
         }
@@ -210,28 +159,8 @@ void Simulator::cycle() {
 }
 
 void Simulator::register_model(std::unique_ptr<Model> model) {
-  if(_weight_table.find(model->get_name()) == _weight_table.end()) {
-    model->initialize_weight(_weight_table[model->get_name()]);
-  } 
   _models.push_back(std::move(model));
   std::push_heap(_models.begin(), _models.end(), CompareModel());
-}
-
-void Simulator::register_language_model(json info, std::unique_ptr<LanguageModel> model) {
-  std::string name = info["name"];
-  std::string trace_file = info["trace_file"];
-  char* onnxim_path_env = std::getenv("ONNXIM_HOME");
-  std::string onnxim_path = onnxim_path_env != NULL?
-  std::string(onnxim_path_env) : std::string("./");
-  trace_file = fs::path(onnxim_path).append("traces").append(trace_file).string();
-  if(_weight_table.find(name) == _weight_table.end()) {
-    model->initialize_weight(_weight_table[name]);
-  }
-  _lang_scheduler = LangScheduler::create(name, trace_file, std::move(model), _config, info);
-}
-
-void Simulator::finish_language_model(uint32_t model_id) {
-  _lang_scheduler->finish_model(model_id);
 }
 
 bool Simulator::running() {
@@ -243,9 +172,6 @@ bool Simulator::running() {
   running = running || _icnt->running();
   running = running || _dram->running();
   running = running || !_scheduler->empty();
-  if(_language_mode) {
-    running = running || _lang_scheduler->busy();
-  }
   return running;
 }
 
@@ -272,12 +198,4 @@ uint32_t Simulator::get_dest_node(MemoryAccess *access) {
   } else {
     return access->core_id * _config.icnt_injection_ports_per_core + (_dram->get_channel_id(access) % _config.icnt_injection_ports_per_core);
   }
-}
-
-const double Simulator::get_tile_ops() {
-  std::chrono::duration<double> duration = _tile_timestamp.back() - _tile_timestamp.front();
-  if (_tile_timestamp.empty())
-    return 0.0;
-  else
-    return _tile_timestamp.size() / duration.count();
 }

@@ -9,17 +9,14 @@ uint32_t generate_mem_access_id() {
   return id_counter++;
 }
 
-addr_type allocate_address(uint32_t size) {
-  static addr_type base_addr{0};
-  addr_type result = base_addr;
-  int offset = 0;
-  if (result % 256 != 0) {
-    offset = 256 - (result % 256);
-  }
-  result += offset;
-  assert(result % 256 == 0);
-  base_addr += (size + offset);
-  base_addr += (256 - base_addr % 256);
+addr_type allocate_address(uint64_t size) {
+  static addr_type next = 0;
+  addr_type result = next;
+  // Keep the original 256-byte alignment and gap between tensors.
+  uint64_t gap = 256 - size % 256;
+  if (size > UINT64_MAX - next || gap > UINT64_MAX - next - size)
+    throw std::overflow_error("tensor address space exhausted");
+  next += size + gap;
   return result;
 }
 
@@ -33,26 +30,23 @@ T get_config_value(json config, std::string key) {
 }
 
 const static std::map<std::string, CoreType> core_type_map = {
-  {"systolic_os", CoreType::SYSTOLIC_OS},
   {"systolic_ws", CoreType::SYSTOLIC_WS}
 };
 
 const static std::map<std::string, DramType> dram_type_map = {
-  {"simple", DramType::SIMPLE},
-  {"ramulator", DramType::RAMULATOR1},
-  {"ramulator2", DramType::RAMULATOR2}
+  {"simple", DramType::SIMPLE}
 };
 
 const static std::map<std::string, IcntType> icnt_type_map = {
-  {"simple", IcntType::SIMPLE},
-  {"booksim2", IcntType::BOOKSIM2}
+  {"simple", IcntType::SIMPLE}
 };
 
 SimulationConfig initialize_config(json config) {
-  SimulationConfig parsed_config;
+  SimulationConfig parsed_config{};
 
   /* Core configs */
   parsed_config.num_cores = get_config_value<uint32_t>(config, "num_cores");
+  if (!parsed_config.num_cores) throw std::invalid_argument("num_cores must be positive");
   parsed_config.core_config = new struct CoreConfig[parsed_config.num_cores];
   parsed_config.core_freq = get_config_value<uint32_t>(config, "core_freq");
   parsed_config.core_print_interval = get_config_value<uint32_t>(config, "core_print_interval");
@@ -73,8 +67,6 @@ SimulationConfig initialize_config(json config) {
     parsed_config.core_config[i].vector_process_bit = core_config["vector_process_bit"];
     parsed_config.core_config[i].add_latency = core_config["add_latency"];
     parsed_config.core_config[i].mul_latency = core_config["mul_latency"];
-    parsed_config.core_config[i].exp_latency = core_config["exp_latency"];
-    parsed_config.core_config[i].gelu_latency = core_config["gelu_latency"];
     parsed_config.core_config[i].add_tree_latency = core_config["add_tree_latency"];
     parsed_config.core_config[i].scalar_sqrt_latency = core_config["scalar_sqrt_latency"];
     parsed_config.core_config[i].scalar_add_latency = core_config["scalar_add_latency"];
@@ -84,8 +76,6 @@ SimulationConfig initialize_config(json config) {
 
     /* SRAM configs */
     parsed_config.core_config[i].sram_width = core_config["sram_width"];
-    parsed_config.core_config[i].spad_size = core_config["spad_size"];
-    parsed_config.core_config[i].accum_spad_size = core_config["accum_spad_size"];
   }
 
   /* DRAM config */
@@ -99,8 +89,6 @@ SimulationConfig initialize_config(json config) {
   parsed_config.dram_freq = get_config_value<uint32_t>(config, "dram_freq");
   if (config.contains("dram_latency"))
     parsed_config.dram_latency = config["dram_latency"];
-  if (config.contains("dram_config_path"))
-    parsed_config.dram_config_path = config["dram_config_path"];
   parsed_config.dram_channels = config["dram_channels"];
   if (config.contains("dram_req_size"))
     parsed_config.dram_req_size = config["dram_req_size"];
@@ -108,10 +96,6 @@ SimulationConfig initialize_config(json config) {
     parsed_config.dram_print_interval = config["dram_print_interval"];
   if(config.contains("dram_nbl"))
     parsed_config.dram_nbl = config["dram_nbl"];
-  if (config.contains("dram_size"))
-    parsed_config.dram_size = config["dram_size"];
-  else
-    parsed_config.dram_size = 0;
 
   /* Icnt config */
   std::string icnt_type = get_config_value<std::string>(config, "icnt_type");
@@ -124,8 +108,6 @@ SimulationConfig initialize_config(json config) {
   parsed_config.icnt_freq = get_config_value<uint32_t>(config, "icnt_freq");
   if (config.contains("icnt_latency"))
     parsed_config.icnt_latency = config["icnt_latency"];
-  if (config.contains("icnt_config_path"))
-    parsed_config.icnt_config_path = config["icnt_config_path"];
   if (config.contains("icnt_print_interval"))
     parsed_config.icnt_print_interval = config["icnt_print_interval"];
   if (config.contains("icnt_injection_ports_per_core"))
@@ -134,43 +116,23 @@ SimulationConfig initialize_config(json config) {
   parsed_config.scheduler_type = get_config_value<std::string>(config, "scheduler");
   parsed_config.precision = get_config_value<uint32_t>(config, "precision");
   parsed_config.layout = get_config_value<std::string>(config, "layout");
-
-  if (config.contains("partition")) {
-    for (int i=0; i<parsed_config.num_cores; i++) {
-      std::string core_partition = "core_" + std::to_string(i);
-      uint32_t partition_id = uint32_t(config["partition"][core_partition]);
-      parsed_config.partiton_map[partition_id].push_back(i);
-      spdlog::info("CPU {}: Partition {}", i, partition_id);
-    }
-  } else {
-    /* Default: all partition 0 */
-    for (int i=0; i<parsed_config.num_cores; i++) {
-      parsed_config.partiton_map[0].push_back(i);
-      spdlog::info("CPU {}: Partition {}", i, 0);
-    }
+  if (parsed_config.layout != "NCHW" && parsed_config.layout != "NHWC")
+    throw std::invalid_argument("invalid tensor layout");
+  if (!parsed_config.precision || !parsed_config.dram_req_size ||
+      parsed_config.dram_req_size % parsed_config.precision || !parsed_config.dram_channels ||
+      !parsed_config.icnt_injection_ports_per_core)
+    throw std::invalid_argument("invalid precision, DRAM line size or port count");
+  for (auto freq : {parsed_config.core_freq, parsed_config.icnt_freq, parsed_config.dram_freq})
+    if (!freq || freq > 1000000) throw std::invalid_argument("invalid clock frequency");
+  for (uint32_t i = 0; i < parsed_config.num_cores; ++i) {
+    const auto& core = parsed_config.core_config[i];
+    if (!core.core_height || core.core_height != core.core_width || core.vector_process_bit < 8)
+      throw std::invalid_argument("invalid core dimensions");
   }
   return parsed_config;
 }
 
-uint32_t ceil_div(uint32_t src, uint32_t div) { return (src+div-1)/div; }
-
-std::vector<uint32_t> parse_dims(const std::string &str) {
-  std::vector<uint32_t> dims;
-  std::string token;
-  std::istringstream tokenStream(str);
-  while (std::getline(tokenStream, token, ',')) {
-      dims.push_back(std::stoi(token));
-  }
-  return dims;
-}
-
-std::string dims_to_string(const std::vector<uint32_t> &dims){
-  std::string str;
-  for (int i=0; i<dims.size(); i++) {
-    str += std::to_string(dims[i]);
-    if (i != dims.size()-1) {
-      str += ",";
-    }
-  }
-  return str;
+uint32_t ceil_div(uint32_t src, uint32_t div) {
+  if (!div) throw std::invalid_argument("ceil_div by zero");
+  return src / div + (src % div != 0);
 }

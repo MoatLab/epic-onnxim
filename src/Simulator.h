@@ -6,7 +6,6 @@
 #include "Interconnect.h"
 #include "Model.h"
 #include "scheduler/Scheduler.h"
-#include "scheduler/LanguageScheduler.h"
 #include <queue>
 
 #define CORE_MASK 0x1 << 1
@@ -15,16 +14,10 @@
 
 class Simulator {
  public:
-  Simulator(SimulationConfig config, bool language_mode);
+  Simulator(SimulationConfig config);
   void register_model(std::unique_ptr<Model> model);
-  void register_language_model(json info, std::unique_ptr<LanguageModel> model);
-  void finish_language_model(uint32_t model_id);
   void run_simulator();
-  const double get_tile_ops();
-  const size_t get_number_tile() { return _tile_timestamp.size(); }
-  // void run_offline(std::string model_name, uint32_t sample_count);
-  // void run_multistream(std::string model_name, uint32_t sample_count,
-  // uint32_t ); void run_server(std::string trace_path);
+  size_t get_number_tile() const { return _tile_count; }
  private:
   void cycle();
   bool running();
@@ -52,14 +45,10 @@ class Simulator {
   uint64_t _icnt_time;
   uint64_t _dram_time;
 
-  addr_type _dram_ch_stride_size;
-
   uint64_t _core_cycles;
 
   uint32_t _cycle_mask;
-  bool _single_run;
-  bool _language_mode;
-  std::unique_ptr<LangScheduler> _lang_scheduler;
+
 
   // Icnt stat
   uint64_t _nr_from_core=0;
@@ -74,11 +63,6 @@ class Simulator {
         return a->get_request_time() > b->get_request_time();
     }
   };
-  robin_hood::unordered_map<std::string, 
-    std::vector<std::unique_ptr<Tensor>>> _weight_table;
-  std::vector<std::unique_ptr<Model>>  _models;
-  robin_hood::unordered_map<std::string, std::unique_ptr<Model>> _language_models;
-  std::vector<std::chrono::time_point<std::chrono::high_resolution_clock>> _tile_timestamp;
-
-  bool check_defined_model(std::string model_name);
+  std::vector<std::unique_ptr<Model>> _models;
+  size_t _tile_count = 0;
 };
